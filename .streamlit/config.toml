@@ -1,0 +1,23 @@
+[client]
+toolbarMode = "viewer"
+
+[theme]
+baseFontSize = 18
+baseRadius = "0.8rem"
+buttonRadius = "0.65rem"
+showWidgetBorder = true
+showSidebarBorder = true
+
+[theme.light]
+primaryColor = "#146B66"
+backgroundColor = "#FAFCFB"
+secondaryBackgroundColor = "#EDF4F2"
+textColor = "#172E2C"
+borderColor = "#C4D8D4"
+
+[theme.dark]
+primaryColor = "#75D5C6"
+backgroundColor = "#111D20"
+secondaryBackgroundColor = "#1A2B2D"
+textColor = "#E8F4F2"
+borderColor = "#38514F"

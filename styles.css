@@ -1,0 +1,111 @@
+[data-testid="stAppViewContainer"] {
+    --workspace-width: 82rem;
+    --workspace-gutter: clamp(1rem, 2.8vw, 2.5rem);
+    --surface-line: color-mix(in srgb, currentColor 17%, transparent);
+    --surface-accent: #45ac9b;
+    --surface-radius: 0.95rem;
+}
+
+[data-testid="stHeader"],
+[data-testid="stToolbar"] {
+    min-height: 2.5rem;
+    height: 2.5rem;
+}
+
+[data-testid="stMainBlockContainer"],
+[data-testid="stBottomBlockContainer"] {
+    max-width: var(--workspace-width);
+    padding-inline: var(--workspace-gutter);
+}
+
+[data-testid="stMainBlockContainer"] {
+    padding-top: 2.65rem;
+}
+
+[data-testid="stBottomBlockContainer"] {
+    padding-top: 0.7rem;
+    padding-bottom: max(0.85rem, env(safe-area-inset-bottom));
+}
+
+[data-testid="stSidebarHeader"] {
+    height: 2.4rem;
+    margin-bottom: 0.25rem;
+}
+
+[data-testid="stSidebarUserContent"] {
+    padding-bottom: max(1rem, env(safe-area-inset-bottom));
+}
+
+.st-key-plot-settings h2 {
+    padding-block: 0;
+    font-size: 1.35rem;
+}
+
+.st-key-plot-settings textarea {
+    font-size: 0.9rem;
+    line-height: 1.5;
+}
+
+.st-key-plot-actions {
+    padding-top: 0.85rem;
+    border-top: 1px solid var(--surface-line);
+}
+
+.st-key-plot-header {
+    padding: clamp(1rem, 2vw, 1.7rem);
+    border: 1px solid var(--surface-line);
+    border-radius: var(--surface-radius);
+    background:
+        radial-gradient(ellipse at 95% 0%, color-mix(in srgb, var(--surface-accent) 24%, transparent), transparent 76%),
+        color-mix(in srgb, var(--surface-accent) 6%, transparent);
+}
+
+.st-key-plot-header h1 {
+    padding-block: 0;
+    font-size: clamp(1.75rem, 3.8vw, 3rem);
+    letter-spacing: -0.035em;
+    text-wrap: balance;
+}
+
+.st-key-plot-header p {
+    margin-bottom: 0;
+}
+
+.st-key-plot-examples {
+    padding-top: 0.25rem;
+}
+
+.st-key-plot-dialog [data-testid="stChatMessage"] {
+    padding: clamp(0.75rem, 1.25vw, 1.25rem);
+    border: 1px solid var(--surface-line);
+    border-radius: var(--surface-radius);
+    background: color-mix(in srgb, currentColor 3%, transparent);
+}
+
+.st-key-plot-dialog [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
+    background: color-mix(in srgb, var(--surface-accent) 10%, transparent);
+}
+
+.st-key-plot-dialog [data-testid^="stChatMessageAvatar"] {
+    border: 1px solid var(--surface-line);
+    background: color-mix(in srgb, var(--surface-accent) 24%, transparent);
+    color: inherit;
+}
+
+.st-key-plot-dialog [data-testid="stMarkdownContainer"] {
+    overflow-wrap: anywhere;
+}
+
+[data-testid="stChatInput"] textarea {
+    font-size: 1rem;
+}
+
+@media (max-width: 640px) {
+    [data-testid="stMainBlockContainer"] {
+        padding-top: 2.9rem;
+    }
+
+    .st-key-plot-dialog [data-testid="stChatMessage"] {
+        gap: 0.6rem;
+    }
+}

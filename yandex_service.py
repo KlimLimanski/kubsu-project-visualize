@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import PurePosixPath
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 
 from httpx import HTTPError
 from openai import APIError, OpenAI
@@ -12,7 +12,9 @@ from PIL import Image
 API_URL = "https://ai.api.cloud.yandex.net/v1"
 DEFAULT_MODEL = "deepseek-v4.1-flash"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-MAX_FILE_BYTES = 20 * 1024 * 1024
+MAX_FILE_MIB = 20
+MAX_FILE_BYTES = MAX_FILE_MIB * 1024 * 1024
+ATTACHMENT_TTL_SECONDS = 86_400
 MAX_IMAGE_PIXELS = 20_000_000
 WAIT_SECONDS = 180
 REQUEST_SECONDS = 45
@@ -67,13 +69,35 @@ def api_error_label(error):
     return type(error).__name__
 
 
-def run_turn(client, model_uri, instructions, message, previous_response_id=None):
+def upload_attachment(client, name, data):
+    """Upload a source file for use in a Code Interpreter container."""
+    if not data:
+        raise TurnError(f"Файл «{name}» пуст.")
+    if len(data) > MAX_FILE_BYTES:
+        raise TurnError(f"Файл «{name}» больше {MAX_FILE_MIB} МиБ.")
+    try:
+        uploaded = client.files.create(
+            file=(name, data),
+            purpose="user_data",
+            expires_after={"anchor": "created_at", "seconds": ATTACHMENT_TTL_SECONDS},
+        )
+    except (APIError, HTTPError) as error:
+        raise TurnError(f"Не удалось загрузить «{name}» в Yandex AI Studio ({api_error_label(error)}).") from None
+    if not uploaded.id or getattr(uploaded, "status", None) == "error":
+        raise TurnError(f"Yandex AI Studio не приняла файл «{name}».")
+    return uploaded.id, getattr(uploaded, "expires_at", None) or int(time()) + ATTACHMENT_TTL_SECONDS
+
+
+def run_turn(client, model_uri, instructions, message, previous_response_id=None, *, file_ids=()):
+    container = {"type": "auto"}
+    if file_ids:
+        container["file_ids"] = list(file_ids)
     request = {
         "model": model_uri,
         "instructions": instructions,
         "input": message,
         "store": True,
-        "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+        "tools": [{"type": "code_interpreter", "container": container}],
         "tool_choice": "auto",
         "stream": True,
     }

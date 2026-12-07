@@ -2,6 +2,7 @@ import hashlib
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
+from time import time
 from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
@@ -23,10 +24,18 @@ class AppTests(unittest.TestCase):
         return next(button for button in app.button if button.label == label)
 
     def test_clarification_edit_download_and_reset(self):
-        def answer(_client, _model, _instructions, message, _previous):
+        formatted_answer = (
+            "**Готово**\n\n"
+            "| x | y |\n| --- | --- |\n| 0 | 0 |\n\n"
+            r"Формула \(y=\sin(x-2)\)." "\n\n"
+            r"Дополнительно \[y=\sin(x-2)\]" "\n\n"
+            "[Скачать PNG](sandbox:/app/output/sin.png)"
+        )
+
+        def answer(_client, _model, _instructions, message, _previous, *, file_ids):
             if message == "Вправо":
                 file = PlotFile("file1", "sin.png", data=make_png())
-                return TurnResult("r2", "Готово", "plot()", "", [file], {})
+                return TurnResult("r2", formatted_answer, "plot()", "", [file], {})
             return TurnResult("r1", "В какую сторону?", "", "", [], {})
 
         with (
@@ -35,8 +44,13 @@ class AppTests(unittest.TestCase):
             patch("yandex_service.download_plot") as download,
         ):
             app = self.create_app()
-            app.chat_input[0].set_value("Сдвинь синус на 2").run()
+            self.button(app, "Синус").click().run()
+            run.assert_not_called()
+            message = "Сдвинь **синус** на 2"
+            app.chat_input[0].set_value(message).run()
             self.assertFalse(app.exception)
+            self.assertIn(message, [element.value for element in app.markdown])
+            self.assertEqual(run.call_args.args[-2], message)
             self.assertIsNone(run.call_args.args[-1])
             self.assertEqual(app.session_state.previous_response_id, "r1")
 
@@ -49,6 +63,13 @@ class AppTests(unittest.TestCase):
             self.assertEqual(app.session_state.previous_response_id, "r2")
             self.assertEqual(app.session_state.journal[1]["prompt_hash"], hashlib.sha256(instructions.encode()).hexdigest())
             self.assertNotIn("fixture-only", str(app.session_state.journal))
+            rendered = next(element for element in app.markdown if element.value.startswith("**Готово**"))
+            self.assertIn("| x | y |", rendered.value)
+            self.assertIn(r"$y=\sin(x-2)$", rendered.value)
+            self.assertIn("$$\n" + r"y=\sin(x-2)" + "\n$$", rendered.value)
+            self.assertNotIn("sandbox:", rendered.value)
+            self.assertFalse(rendered.proto.allow_html)
+            self.assertEqual(app.session_state.journal[1]["text"], formatted_answer)
             buttons = {button.proto.label: button.proto for button in app.get("download_button")}
             self.assertTrue(buttons["Скачать sin.png"].ignore_rerun)
             self.assertEqual(download.call_count, 1)
@@ -67,6 +88,45 @@ class AppTests(unittest.TestCase):
             self.assertEqual(len(app.session_state.journal), 2)
             app.chat_input[0].set_value("Добавь ещё косинус").run()
             self.assertIsNone(run.call_args.args[-1])
+
+    def test_attachments_follow_the_current_dialog_without_reuploading(self):
+        expires_at = int(time()) + 3600
+        with (
+            patch("yandex_service.make_client", return_value=nullcontext(object())),
+            patch("yandex_service.upload_attachment", side_effect=[("csv1", expires_at), ("csv2", expires_at)]) as upload,
+            patch("yandex_service.run_turn", return_value=TurnResult("r", "Что построить?", "", "", [], {})) as run,
+        ):
+            app = self.create_app()
+            app.chat_input[0].upload("first.csv", b"x,y\n1,4").upload("second.csv", b"x,y\n2,5").run()
+            self.assertFalse(app.exception)
+            self.assertEqual(run.call_args.kwargs["file_ids"], ("csv1", "csv2"))
+            self.assertIn("Я приложил файлы", run.call_args.args[-2])
+            self.assertEqual([a["name"] for a in app.session_state.journal[0]["attachments"]], ["first.csv", "second.csv"])
+            self.assertIn("📎 first.csv", [element.value for element in app.text])
+            self.assertNotIn("x,y", str(app.session_state.journal))
+
+            app.chat_input[0].set_value("Построй график по обоим файлам").run()
+            self.assertEqual(run.call_args.kwargs["file_ids"], ("csv1", "csv2"))
+            self.assertEqual(run.call_args.args[-1], "r")
+            self.assertEqual(upload.call_count, 2)
+
+            app.checkbox[0].set_value(True).run()
+            self.button(app, "Новый диалог").click().run()
+            app.chat_input[0].set_value("Построй синус").run()
+            self.assertEqual(run.call_args.kwargs["file_ids"], ())
+
+    def test_failed_attachment_upload_does_not_send_the_message(self):
+        with (
+            patch("yandex_service.make_client", return_value=nullcontext(object())),
+            patch("yandex_service.upload_attachment", side_effect=TurnError("Не удалось загрузить CSV.")),
+            patch("yandex_service.run_turn") as run,
+        ):
+            app = self.create_app()
+            app.chat_input[0].upload("data.csv", b"x,y\n1,2").set_value("Построй график").run()
+            self.assertFalse(app.exception)
+            run.assert_not_called()
+            self.assertIsNone(app.session_state.previous_response_id)
+            self.assertEqual(app.session_state.journal[0]["status"], "failed")
 
     def test_pending_response_and_png_retry_do_not_regenerate(self):
         plot = PlotFile("file1", "sin.png")

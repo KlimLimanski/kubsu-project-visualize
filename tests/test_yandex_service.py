@@ -63,6 +63,33 @@ def mock_client(handler):
 
 
 class YandexServiceTests(unittest.TestCase):
+    def test_file_upload_and_attachment_payload(self):
+        requests = []
+
+        def handler(request):
+            requests.append(request)
+            if request.url.path == "/v1/files":
+                return httpx.Response(200, json={
+                    "id": "csv1", "object": "file", "filename": "points.csv", "purpose": "user_data",
+                    "bytes": 7, "status": "uploaded", "created_at": 1, "expires_at": 86_401,
+                })
+            return stream(event("response.completed", response_document("r", "completed")))
+
+        with mock_client(handler) as client:
+            file_id, expires_at = service.upload_attachment(client, "points.csv", b"x,y\n0,1")
+            service.run_turn(client, "model", "P1", "Построй график", "previous", file_ids=(file_id,))
+        self.assertEqual(expires_at, 86_401)
+        multipart = requests[0].content
+        self.assertIn(b'x,y\n0,1', multipart)
+        self.assertIn(b'filename="points.csv"', multipart)
+        self.assertIn(b"user_data", multipart)
+        self.assertIn(b"86400", multipart)
+        submit = json.loads(requests[1].content)
+        self.assertEqual(submit["previous_response_id"], "previous")
+        self.assertEqual(submit["tools"], [
+            {"type": "code_interpreter", "container": {"type": "auto", "file_ids": ["csv1"]}}
+        ])
+
     def test_png_and_context_round_trip_uses_yandex_endpoints(self):
         requests = []
         png = make_png()

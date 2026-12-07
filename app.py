@@ -2,16 +2,54 @@
 
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
+from time import time
 from uuid import uuid4
 
 import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
 
-from yandex_service import DEFAULT_MODEL, TurnError, download_plot, make_client, recover_turn, run_turn
+from yandex_service import (
+    DEFAULT_MODEL,
+    MAX_FILE_MIB,
+    TurnError,
+    download_plot,
+    make_client,
+    recover_turn,
+    run_turn,
+    upload_attachment,
+)
 
 PROMPT_DIR = Path(__file__).with_name("prompts")
+EXAMPLES = (
+    ("Синус", "Построй график синус икс на интервале от −1 до 1."),
+    ("Две кривые", "Построй sin(x) и cos(x) на одном рисунке на интервале от −3 до 3."),
+    ("График с разрывом", "Построй 1/(x − 2) на интервале от −1 до 5."),
+)
+RESPONSE_MARKUP = re.compile(
+    r"(?P<code>^ {0,3}(?P<fence>\x60{3,}|~{3,})[^\n]*\n[\s\S]*?"
+    r"(?:^ {0,3}(?P=fence)[ \t]*$|\Z)|(?P<ticks>\x60+)[^\n]*?(?P=ticks))"
+    r"|!?\[[^\]\n]*]\(\s*<?sandbox:[^)\n]*\)"
+    r"|\\\[(?P<display>[\s\S]+?)\\\]"
+    r"|\\\((?P<inline>[^\n]+?)\\\)",
+    re.MULTILINE,
+)
+
+
+def response_markdown(text):
+    def replace(match):
+        if match["code"] is not None:
+            return match[0]
+        if match["display"] is not None:
+            return f"\n\n$$\n{match['display'].strip()}\n$$\n\n"
+        if match["inline"] is not None:
+            return "$" + match["inline"].strip() + "$"
+        # Container URLs are only valid inside Code Interpreter.
+        return ""
+
+    return RESPONSE_MARKUP.sub(replace, text).strip()
 
 
 def read_prompt(version):
@@ -47,7 +85,7 @@ def apply_preset():
     st.session_state.instructions = read_prompt(st.session_state.preset)
 
 
-def new_attempt(message, model):
+def new_attempt(message, model, files=()):
     state = st.session_state
     instructions = state.instructions
     record = {
@@ -64,6 +102,10 @@ def new_attempt(message, model):
         "text": "",
         "code": "",
         "logs": "",
+        "attachments": [
+            {"name": Path(file.name.replace("\\", "/")).name or "attachment", "size": file.size}
+            for file in files
+        ],
         "files": [],
         "raw": None,
         "error": None,
@@ -73,6 +115,28 @@ def new_attempt(message, model):
     state.turns.append(turn)
     state.journal.append(record)
     return turn
+
+
+def attach_files(client, turn, files):
+    active = {}
+    timestamp = time()
+    for previous_turn in st.session_state.turns:
+        record = previous_turn["record"]
+        if record["status"] == "completed":
+            for attachment in record.get("attachments", []):
+                if attachment.get("expires_at", 0) > timestamp:
+                    active[attachment["name"]] = attachment["file_id"]
+
+    attachments = turn["record"]["attachments"]
+    names = {attachment["name"] for attachment in attachments}
+    if len(names) != len(attachments):
+        raise TurnError("В сообщении есть файлы с одинаковыми именами. Переименуйте один и прикрепите их снова.")
+    for attachment, file in zip(attachments, files, strict=True):
+        name = attachment["name"]
+        file_id, expires_at = upload_attachment(client, name, file.getvalue())
+        attachment.update(file_id=file_id, expires_at=expires_at)
+        active[name] = file_id
+    return tuple(active.values())
 
 
 def update_file_records(turn):
@@ -124,31 +188,38 @@ def fail_turn(turn, error):
     st.session_state.pending = turn if error.recoverable else None
 
 
+def render_user_message(record):
+    with st.chat_message("user"):
+        if record["message"]:
+            st.markdown(record["message"], anchors=False)
+        for attachment in record.get("attachments", []):
+            st.text(f"📎 {attachment['name']}")
+
+
 def render_turn(turn, settings):
     record = turn["record"]
     attempt_id = record["attempt_id"]
-    with st.chat_message("user"):
-        st.text(record["message"])
-    with st.chat_message("assistant"):
-        if record["text"]:
-            st.text(record["text"])
+    render_user_message(record)
+    with st.chat_message("assistant", avatar=":material/show_chart:"):
+        if markdown := response_markdown(record["text"]):
+            st.markdown(markdown, anchors=False)
         if record["error"]:
             st.warning(record["error"])
-        if record["response_id"]:
-            st.caption(f"ID ответа · {record['response_id']}")
         if record["status"] == "completed" and not turn["files"]:
             st.caption("К этому ответу PNG не приложен.")
         for index, plot in enumerate(turn["files"]):
             if plot.data is not None:
-                st.image(plot.data, width="stretch")
-                st.download_button(
-                    f"Скачать {plot.name}",
-                    plot.data,
-                    file_name=plot.name,
-                    mime="image/png",
-                    key=f"download-{attempt_id}-{index}",
-                    on_click="ignore",
-                )
+                with st.container(border=True):
+                    st.image(plot.data, width="stretch")
+                    st.download_button(
+                        f"Скачать {plot.name}",
+                        plot.data,
+                        file_name=plot.name,
+                        mime="image/png",
+                        icon=":material/download:",
+                        key=f"download-{attempt_id}-{index}",
+                        on_click="ignore",
+                    )
             elif plot.error:
                 st.warning(f"Не удалось загрузить {plot.name}: {plot.error}.")
                 if st.button(
@@ -175,37 +246,48 @@ def render_turn(turn, settings):
                     )
                 if record["logs"]:
                     st.text(record["logs"])
+        if record["response_id"]:
+            st.caption(f"ID ответа · {record['response_id']}")
 
 
 def render_sidebar(settings):
     state = st.session_state
     with st.sidebar:
-        st.header("Настройки")
-        if settings:
-            st.caption(f"Модель · {settings[2].rsplit('/', 1)[-1]}")
-        st.selectbox("Версия промпта", ("P0", "P1", "P2"), index=1, key="preset")
-        st.button("Загрузить версию в редактор", on_click=apply_preset)
-        st.text_area("Системная инструкция", key="instructions", height=280)
-        if state.turns:
-            st.checkbox("Я сохранил нужные PNG и код", key="confirm_reset")
-        st.button(
-            "Новый диалог",
-            on_click=reset_dialog,
-            disabled=bool(state.turns) and not state.confirm_reset,
-        )
-        if state.journal:
-            journal = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in state.journal)
-            st.download_button(
-                "Скачать журнал сеанса",
-                journal,
-                file_name="dialogues.jsonl",
-                mime="application/x-ndjson",
-                on_click="ignore",
+        with st.container(key="plot-settings", gap="small"):
+            st.header("Настройки", anchor=False)
+            if settings:
+                st.caption(f"Модель · {settings[2].rsplit('/', 1)[-1]}")
+            st.selectbox("Версия промпта", ("P0", "P1", "P2"), index=1, key="preset")
+            st.button("Загрузить версию в редактор", on_click=apply_preset, width="stretch")
+            st.text_area("Системная инструкция", key="instructions", height=235)
+        with st.container(key="plot-actions", gap="small"):
+            if state.turns:
+                st.checkbox("Я сохранил нужные PNG и код", key="confirm_reset")
+            st.button(
+                "Новый диалог",
+                on_click=reset_dialog,
+                disabled=bool(state.turns) and not state.confirm_reset,
+                icon=":material/add:",
+                width="stretch",
             )
+            if state.journal:
+                journal = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in state.journal)
+                st.download_button(
+                    "Скачать журнал сеанса",
+                    journal,
+                    file_name="dialogues.jsonl",
+                    mime="application/x-ndjson",
+                    icon=":material/download:",
+                    width="stretch",
+                    on_click="ignore",
+                )
 
 
 def main():
-    st.set_page_config(page_title="Графики по описанию", page_icon="📈")
+    st.set_page_config(
+        page_title="Графики по описанию", page_icon=":material/show_chart:", layout="wide"
+    )
+    st.html(Path(__file__).with_name("styles.css"))
     state = st.session_state
     if "dialog_id" not in state:
         state.journal = []
@@ -214,54 +296,69 @@ def main():
 
     settings = connection_settings()
     render_sidebar(settings)
-    st.title("Графики по описанию")
+    input_key = f"message-{state.dialog_id}"
+    with st.container(key="plot-header", gap="small"):
+        st.title("Графики по описанию", anchor=False)
+        st.markdown("Постройте график по тексту и меняйте его в том же диалоге.")
     if settings is None:
         st.info("Укажите ключ и ID каталога Яндекса в .streamlit/secrets.toml. Шаблон есть в secrets.example.toml.")
-    if not state.turns:
-        st.write("Опишите график обычными словами, затем уточняйте его в том же диалоге.")
-        st.caption("Например, построй график синус икс на интервале от −1 до 1.")
+    if settings and not state.turns:
+        with st.container(key="plot-examples", gap="small"):
+            st.markdown("**Попробуйте готовый запрос**")
+            for column, (label, example) in zip(st.columns(len(EXAMPLES), gap="small"), EXAMPLES, strict=True):
+                if column.button(label, width="stretch"):
+                    state[input_key] = example
 
-    for turn in state.turns:
-        render_turn(turn, settings)
+    conversation = st.container(key="plot-dialog", gap="small")
+    with conversation:
+        for turn in state.turns:
+            render_turn(turn, settings)
 
-    if state.pending and st.button("Проверить статус ответа", disabled=settings is None):
-        turn = state.pending
-        with st.spinner("Проверяем статус в Yandex AI Studio…"), make_client(*settings[:2]) as client:
-            try:
-                result = recover_turn(client, turn["record"]["response_id"], turn["streamed_code"])
-            except TurnError as error:
-                fail_turn(turn, error)
-            else:
-                finish_turn(turn, result, client)
-        st.rerun()
-
-    message = st.chat_input(
-        "Что построить или изменить?",
-        key=f"message-{state.dialog_id}",
-        disabled=settings is None or state.pending is not None,
-    )
-    if message and message.strip():
-        if not state.instructions.strip():
-            st.warning("Введите системную инструкцию в настройках.")
-            return
-        turn = new_attempt(message.strip(), settings[2])
-        record = turn["record"]
-        with st.chat_message("user"):
-            st.text(record["message"])
-        with st.chat_message("assistant"), st.spinner("Строим график или уточняем задачу…"):
-            with make_client(*settings[:2]) as client:
+        if state.pending and st.button("Проверить статус ответа", disabled=settings is None):
+            turn = state.pending
+            with st.spinner("Проверяем статус в Yandex AI Studio…"), make_client(*settings[:2]) as client:
                 try:
-                    result = run_turn(
-                        client,
-                        record["model_uri"],
-                        record["instructions"],
-                        record["message"],
-                        record["previous_response_id"],
-                    )
+                    result = recover_turn(client, turn["record"]["response_id"], turn["streamed_code"])
                 except TurnError as error:
                     fail_turn(turn, error)
                 else:
                     finish_turn(turn, result, client)
+            st.rerun()
+
+    submission = st.chat_input(
+        "Что построить или изменить?",
+        key=input_key,
+        accept_file="multiple",
+        max_upload_size=MAX_FILE_MIB,
+        disabled=settings is None or state.pending is not None,
+    )
+    if submission and (submission.text.strip() or submission.files):
+        if not state.instructions.strip():
+            st.warning("Введите системную инструкцию в настройках.")
+            return
+        turn = new_attempt(submission.text.strip(), settings[2], submission.files)
+        record = turn["record"]
+        with conversation:
+            render_user_message(record)
+            with st.chat_message("assistant", avatar=":material/show_chart:"), st.spinner(
+                "Обрабатываем запрос…"
+            ):
+                with make_client(*settings[:2]) as client:
+                    try:
+                        file_ids = attach_files(client, turn, submission.files)
+                        message = record["message"] or "Я приложил файлы. Уточни, какой график по ним нужно построить."
+                        result = run_turn(
+                            client,
+                            record["model_uri"],
+                            record["instructions"],
+                            message,
+                            record["previous_response_id"],
+                            file_ids=file_ids,
+                        )
+                    except TurnError as error:
+                        fail_turn(turn, error)
+                    else:
+                        finish_turn(turn, result, client)
         st.rerun()
 
 
